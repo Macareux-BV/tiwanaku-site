@@ -1,0 +1,128 @@
+/**
+ * POST /api/subscribe   { email, name, website }
+ *
+ * Zet een aanmelding door naar de nieuwsbriefdienst. De API-sleutel blijft
+ * server-side; de browser ziet hem nooit.
+ *
+ * Omgevingsvariabelen (Vercel > Settings > Environment Variables):
+ *   NEWSLETTER_API_KEY      sleutel van de dienst
+ *   NEWSLETTER_LIST_ID      id van de lijst
+ *   NEWSLETTER_DOUBLE_OPTIN "true" als de lijst dubbele opt-in gebruikt
+ *
+ * Van dienst wisselen? Dan verander je alleen addSubscriber() hieronder.
+ *
+ * Let op de extensie .mjs — Vercel leest een .js-bestand als CommonJS
+ * tenzij er een package.json met "type": "module" naast staat. Deze code is
+ * een ES-module, dus .mjs. De URL blijft /api/subscribe.
+ */
+
+const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+
+// Simpele geheugenrem tegen herhaald posten vanaf hetzelfde adres.
+// Overleeft geen koude start — bewust, want het is een rem, geen slot.
+const recent = new Map();
+const WINDOW_MS = 60_000;
+const MAX_PER_WINDOW = 5;
+
+function rateLimited(ip) {
+  const now = Date.now();
+  const hits = (recent.get(ip) ?? []).filter((t) => now - t < WINDOW_MS);
+  hits.push(now);
+  recent.set(ip, hits);
+  if (recent.size > 5000) recent.clear();
+  return hits.length > MAX_PER_WINDOW;
+}
+
+/**
+ * De enige plek die per dienst verschilt. Nu ingericht voor Laposta.
+ *
+ * Laposta v2: POST https://api.laposta.nl/v2/member
+ * Authenticatie is HTTP Basic met de API-sleutel als gebruikersnaam en een
+ * leeg wachtwoord.
+ *
+ * Dubbele opt-in zet je aan bij de lijst zelf in Laposta, niet hier. Staat
+ * die aan, dan stuurt Laposta de bevestigingsmail; wij geven dat door aan
+ * de pagina zodat die het juiste bericht toont.
+ */
+async function addSubscriber(email, name, ip) {
+  const key = (process.env.NEWSLETTER_API_KEY || "").trim();
+  const list = (process.env.NEWSLETTER_LIST_ID || "").trim();
+  if (!key || !list) {
+    // Benoem welke ontbreekt, zodat de log meteen het antwoord geeft.
+    const missing = [!key && "NEWSLETTER_API_KEY", !list && "NEWSLETTER_LIST_ID"]
+      .filter(Boolean)
+      .join(" + ");
+    const seen = Object.keys(process.env)
+      .filter((k) => k.startsWith("NEWSLETTER"))
+      .join(", ") || "geen";
+    console.error(`ontbreekt: ${missing} | wel gevonden: ${seen}`);
+    return { ok: false, status: 500, reason: "not-configured" };
+  }
+
+  const doubleOptIn = process.env.NEWSLETTER_DOUBLE_OPTIN === "true";
+
+  const body = new URLSearchParams();
+  body.set("list_id", list);
+  body.set("email", email);
+  if (ip && ip !== "onbekend") body.set("ip", ip);
+  if (name) body.set("custom_fields[naam]", name);
+
+  const res = await fetch("https://api.laposta.nl/v2/member", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      Authorization: "Basic " + Buffer.from(`${key}:`).toString("base64"),
+    },
+    body,
+  });
+
+  if (res.ok) return { ok: true, pending: doubleOptIn };
+
+  // Al aangemeld is geen fout voor de bezoeker.
+  const text = await res.text();
+  if (res.status === 400 && /bestaat al|already exists|duplicate/i.test(text)) {
+    return { ok: true, pending: false };
+  }
+  return { ok: false, status: 502, reason: `provider-${res.status}` };
+}
+
+
+export default async function handler(req, res) {
+  if (req.method !== "POST") {
+    res.setHeader("Allow", "POST");
+    return res.status(405).json({ error: "Method not allowed" });
+  }
+
+  const ip =
+    (req.headers["x-forwarded-for"] || "").split(",")[0].trim() || "onbekend";
+  if (rateLimited(ip)) {
+    return res.status(429).json({ error: "Too many requests" });
+  }
+
+  const { email, name, website } = req.body ?? {};
+
+  // Honeypot: alleen bots vullen dit veld in. Doe alsof het gelukt is.
+  if (website) return res.status(200).json({ ok: true, pending: false });
+
+  if (typeof email !== "string" || !EMAIL_RE.test(email.trim())) {
+    return res.status(400).json({ error: "Invalid email" });
+  }
+
+  const cleanName =
+    typeof name === "string" ? name.trim().slice(0, 80) : "";
+
+  const result = await addSubscriber(
+    email.trim().toLowerCase(),
+    cleanName,
+    ip
+  );
+
+  if (result.ok) {
+    return res.status(200).json({ ok: true, pending: Boolean(result.pending) });
+  }
+
+  console.error("subscribe failed:", result.reason);
+  return res
+    .status(result.status)
+    .json({ error: "Could not subscribe", code: result.reason });
+}
